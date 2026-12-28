@@ -4,12 +4,18 @@ import { Observable } from 'rxjs';
 import { Product, ProductImage, ProductListResponse } from '../models/product.model';
 import { environment } from '../../../environments/environment';
 
+/** Mirrors the backend's ProductSort enum. Sent lowercase; the API accepts either case. */
+export type ProductSortKey = 'recommended' | 'newest' | 'price_asc' | 'price_desc';
+
 export interface ProductQuery {
-  categoryId?: string;
+  /** Repeated as one `categoryId` param per id — the API unions them. */
+  categoryIds?: string[];
   search?: string;
+  minPrice?: string | number;
+  maxPrice?: string | number;
   page?: number;
   size?: number;
-  sort?: string;
+  sort?: ProductSortKey;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -20,8 +26,15 @@ export class ProductService {
     let params = new HttpParams()
       .set('page', query.page ?? 0)
       .set('size', query.size ?? 20);
-    if (query.categoryId) params = params.set('categoryId', query.categoryId);
+    // append, not set: the API takes a repeated `categoryId` param for a multi-category filter,
+    // and set() would keep only the last id.
+    for (const categoryId of query.categoryIds ?? []) {
+      params = params.append('categoryId', categoryId);
+    }
     if (query.search) params = params.set('search', query.search);
+    // != null rather than truthiness — minPrice=0 is a legitimate bound.
+    if (query.minPrice != null) params = params.set('minPrice', query.minPrice);
+    if (query.maxPrice != null) params = params.set('maxPrice', query.maxPrice);
     if (query.sort) params = params.set('sort', query.sort);
 
     return this.http.get<ProductListResponse>(`${environment.apiUrl}/products`, { params });

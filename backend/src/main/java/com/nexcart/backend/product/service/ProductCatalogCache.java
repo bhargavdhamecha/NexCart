@@ -2,6 +2,7 @@ package com.nexcart.backend.product.service;
 
 import com.nexcart.backend.common.dto.PageResponse;
 import com.nexcart.backend.product.dto.ProductCatalogEntry;
+import com.nexcart.backend.product.dto.ProductFilter;
 import java.util.UUID;
 import org.springframework.data.domain.Pageable;
 
@@ -16,7 +17,7 @@ import org.springframework.data.domain.Pageable;
  */
 public interface ProductCatalogCache {
 
-	PageResponse<ProductCatalogEntry> getPage(UUID categoryId, String search, Pageable pageable);
+	PageResponse<ProductCatalogEntry> getPage(ProductFilter filter, Pageable pageable);
 
 	ProductCatalogEntry getEntry(UUID productId);
 }

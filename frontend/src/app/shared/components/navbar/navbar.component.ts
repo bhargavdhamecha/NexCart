@@ -35,7 +35,7 @@ import { Router } from '@angular/router';
           <input
             id="globalSearch"
             [(ngModel)]="searchQuery"
-            placeholder="Search products, categories and brands"
+            placeholder="Search products"
             (keydown.enter)="onSearch()"
             aria-label="Search products"
           >
@@ -219,9 +219,10 @@ export class NavbarComponent {
   userMenuOpen = false;
 
   onSearch(): void {
-    if (this.searchQuery.trim()) {
-      this.router.navigate(['/products'], { queryParams: { q: this.searchQuery.trim() } });
-    }
+    // An empty box navigates with no `q` rather than doing nothing, so clearing the field and
+    // pressing Enter actually clears the search instead of leaving the old results up.
+    const query = this.searchQuery.trim();
+    this.router.navigate(['/products'], { queryParams: query ? { q: query } : {} });
   }
 
   toggleUserMenu(): void {

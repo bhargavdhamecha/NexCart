@@ -8,6 +8,7 @@ import com.nexcart.backend.product.domain.Product;
 import com.nexcart.backend.product.domain.ProductStatus;
 import com.nexcart.backend.product.dto.ProductCatalogEntry;
 import com.nexcart.backend.product.dto.ProductCreateRequest;
+import com.nexcart.backend.product.dto.ProductFilter;
 import com.nexcart.backend.product.dto.ProductSummary;
 import com.nexcart.backend.product.dto.ProductUpdateRequest;
 import com.nexcart.backend.product.repository.ProductRepository;
@@ -36,8 +37,8 @@ public class ProductServiceImpl implements ProductService {
 	// checkout anywhere never needs to invalidate this cache (see ProductCatalogEntry's javadoc).
 	@Override
 	@Transactional(readOnly = true)
-	public PageResponse<ProductSummary> list(UUID categoryId, String search, Pageable pageable) {
-		PageResponse<ProductCatalogEntry> page = productCatalogCache.getPage(categoryId, search, pageable);
+	public PageResponse<ProductSummary> list(ProductFilter filter, Pageable pageable) {
+		PageResponse<ProductCatalogEntry> page = productCatalogCache.getPage(filter, pageable);
 		Map<UUID, Integer> stockByProductId = inventoryService.getAvailableQuantities(
 			page.content().stream().map(ProductCatalogEntry::productId).toList());
 

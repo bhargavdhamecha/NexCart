@@ -33,6 +33,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.cache.CacheManager;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
@@ -41,12 +42,15 @@ import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfig
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
 @SpringBootTest
 @ActiveProfiles("test")
 class ProductIntegrationTest {
+
+	private static final double DEFAULT_PRICE = 19.99;
 
 	private MockMvc mockMvc;
 
@@ -77,6 +81,9 @@ class ProductIntegrationTest {
 	@Autowired
 	private WebApplicationContext webApplicationContext;
 
+	@Autowired
+	private CacheManager cacheManager;
+
 	private UUID categoryId;
 
 	@BeforeEach
@@ -90,6 +97,11 @@ class ProductIntegrationTest {
 		categoryRepository.deleteAll();
 		refreshSessionRepository.deleteAll();
 		userRepository.deleteAll();
+		// The test CacheManager is a real ConcurrentMapCacheManager shared across the whole Spring
+		// context, so truncating tables is not enough — cached pages survive into the next test.
+		// Tests that create a product happen to get away with it (create() evicts productList
+		// wholesale), but any read-only test would otherwise assert against another test's cache.
+		cacheManager.getCacheNames().forEach(name -> cacheManager.getCache(name).clear());
 		categoryId = categoryRepository.save(Category.create("Electronics")).getId();
 	}
 
@@ -209,6 +221,304 @@ class ProductIntegrationTest {
 			.andExpect(jsonPath("$.totalElements").value(5))
 			.andExpect(jsonPath("$.totalPages").value(3))
 			.andExpect(jsonPath("$.number").value(0));
+	}
+
+	@Test
+	void listFiltersBySearchOnTitleCaseInsensitively() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode mouse = createProduct(adminToken, "Wireless Mouse", categoryId, 5);
+		createProduct(adminToken, "Mechanical Keyboard", categoryId, 5);
+
+		MvcResult result = mockMvc.perform(get("/api/v1/products").param("search", "MOUSE"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(result)).containsExactly(mouse.get("productId").asText());
+	}
+
+	@Test
+	void listSearchIgnoresSurroundingWhitespace() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode mouse = createProduct(adminToken, "Wireless Mouse", categoryId, 5);
+		createProduct(adminToken, "Mechanical Keyboard", categoryId, 5);
+
+		MvcResult result = mockMvc.perform(get("/api/v1/products").param("search", "  mouse  "))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(result)).containsExactly(mouse.get("productId").asText());
+	}
+
+	// Regression test for LIKE-wildcard escaping. Before ProductFilter escaped them, a search for
+	// "%" was a wildcard matching the entire catalog rather than the literal character a user typed.
+	@Test
+	void listSearchTreatsWildcardCharactersLiterally() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode discounted = createProduct(adminToken, "50% off bundle", categoryId, 5);
+		createProduct(adminToken, "Plain bundle", categoryId, 5);
+
+		MvcResult percent = mockMvc.perform(get("/api/v1/products").param("search", "%"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(percent)).containsExactly(discounted.get("productId").asText());
+
+		// '_' is LIKE's single-character wildcard, so an unescaped "b_ndle" would match both.
+		MvcResult underscore = mockMvc.perform(get("/api/v1/products").param("search", "b_ndle"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(underscore)).isEmpty();
+	}
+
+	@Test
+	void listFiltersByPriceRange() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode cheap = createProduct(adminToken, "Cheap", categoryId, 5, 500.00);
+		JsonNode mid = createProduct(adminToken, "Mid", categoryId, 5, 5000.00);
+		JsonNode expensive = createProduct(adminToken, "Expensive", categoryId, 5, 50000.00);
+
+		MvcResult under1000 = mockMvc.perform(get("/api/v1/products").param("maxPrice", "1000"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(under1000)).containsExactly(cheap.get("productId").asText());
+
+		MvcResult above10000 = mockMvc.perform(get("/api/v1/products").param("minPrice", "10000"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(above10000)).containsExactly(expensive.get("productId").asText());
+
+		MvcResult between = mockMvc.perform(get("/api/v1/products")
+				.param("minPrice", "1000").param("maxPrice", "10000"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(between)).containsExactly(mid.get("productId").asText());
+	}
+
+	@Test
+	void listPriceRangeBoundsAreInclusive() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode exact = createProduct(adminToken, "Exactly 1000", categoryId, 5, 1000.00);
+
+		MvcResult result = mockMvc.perform(get("/api/v1/products")
+				.param("minPrice", "1000").param("maxPrice", "1000"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(result)).containsExactly(exact.get("productId").asText());
+	}
+
+	@Test
+	void listRejectsMinPriceGreaterThanMaxPrice() throws Exception {
+		mockMvc.perform(get("/api/v1/products").param("minPrice", "5000").param("maxPrice", "1000"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+	}
+
+	@Test
+	void listFiltersByMultipleCategoryIds() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		UUID booksId = categoryRepository.save(Category.create("Books")).getId();
+		UUID fashionId = categoryRepository.save(Category.create("Fashion")).getId();
+		JsonNode laptop = createProduct(adminToken, "Laptop", categoryId, 5);
+		JsonNode novel = createProduct(adminToken, "Novel", booksId, 5);
+		createProduct(adminToken, "Jacket", fashionId, 5);
+
+		MvcResult result = mockMvc.perform(get("/api/v1/products")
+				.param("categoryId", categoryId.toString(), booksId.toString()))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(result))
+			.containsExactlyInAnyOrder(laptop.get("productId").asText(), novel.get("productId").asText());
+	}
+
+	// The predicates must AND together, not OR: each of these products matches exactly one of the
+	// three criteria, and only the last matches all three.
+	@Test
+	void listCombinesSearchCategoryAndPriceFilters() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		UUID booksId = categoryRepository.save(Category.create("Books")).getId();
+		createProduct(adminToken, "Gaming Laptop", booksId, 5, 5000.00);
+		createProduct(adminToken, "Office Chair", categoryId, 5, 5000.00);
+		createProduct(adminToken, "Gaming Laptop Pro", categoryId, 5, 90000.00);
+		JsonNode match = createProduct(adminToken, "Gaming Laptop Air", categoryId, 5, 5000.00);
+
+		MvcResult result = mockMvc.perform(get("/api/v1/products")
+				.param("search", "gaming")
+				.param("categoryId", categoryId.toString())
+				.param("minPrice", "1000")
+				.param("maxPrice", "10000"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(result)).containsExactly(match.get("productId").asText());
+	}
+
+	@Test
+	void listSortsByPrice() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		JsonNode cheap = createProduct(adminToken, "Cheap", categoryId, 5, 500.00);
+		JsonNode mid = createProduct(adminToken, "Mid", categoryId, 5, 5000.00);
+		JsonNode expensive = createProduct(adminToken, "Expensive", categoryId, 5, 50000.00);
+		String cheapId = cheap.get("productId").asText();
+		String midId = mid.get("productId").asText();
+		String expensiveId = expensive.get("productId").asText();
+
+		MvcResult ascending = mockMvc.perform(get("/api/v1/products").param("sort", "price_asc"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(ascending)).containsExactly(cheapId, midId, expensiveId);
+
+		MvcResult descending = mockMvc.perform(get("/api/v1/products").param("sort", "price_desc"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(productIds(descending)).containsExactly(expensiveId, midId, cheapId);
+	}
+
+	// Offset pagination over a non-total ordering can repeat or skip rows across page boundaries,
+	// because the database is free to break ties differently per query. ProductSort appends id ASC
+	// to every order to make it total. This matters especially for the frontend's infinite scroll,
+	// where consecutive pages accumulate into one visible list.
+	@Test
+	void listPaginationIsStableWhenSortValuesTie() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		List<String> created = new ArrayList<>();
+		for (int i = 0; i < 3; i++) {
+			created.add(createProduct(adminToken, "Tied " + i, categoryId, 1, 999.00)
+				.get("productId").asText());
+		}
+
+		List<String> walked = new ArrayList<>();
+		for (int page = 0; page < 3; page++) {
+			MvcResult result = mockMvc.perform(get("/api/v1/products")
+					.param("sort", "price_asc")
+					.param("page", String.valueOf(page))
+					.param("size", "1"))
+				.andExpect(status().isOk())
+				.andReturn();
+			walked.addAll(productIds(result));
+		}
+
+		assertThat(walked).doesNotHaveDuplicates();
+		assertThat(walked).containsExactlyInAnyOrderElementsOf(created);
+	}
+
+	@Test
+	void listRejectsUnknownSortKey() throws Exception {
+		mockMvc.perform(get("/api/v1/products").param("sort", "price;DROP TABLE products"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+	}
+
+	@Test
+	void listRejectsMalformedCategoryId() throws Exception {
+		mockMvc.perform(get("/api/v1/products").param("categoryId", "not-a-uuid"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+	}
+
+	@Test
+	void listRejectsNegativeMinPrice() throws Exception {
+		mockMvc.perform(get("/api/v1/products").param("minPrice", "-1"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+	}
+
+	@Test
+	void listRejectsOverlongSearch() throws Exception {
+		mockMvc.perform(get("/api/v1/products").param("search", "x".repeat(101)))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+	}
+
+	// The product list is Redis-backed in production, so an unbounded ?size= would materialize and
+	// cache an arbitrarily large page.
+	@Test
+	void listCapsPageSize() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		for (int i = 0; i < 3; i++) {
+			createProduct(adminToken, "Product " + i, categoryId, 1);
+		}
+
+		mockMvc.perform(get("/api/v1/products").param("size", "100000"))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.size").value(100));
+	}
+
+	// Establishes that the list cache is actually being hit at all. Without this, the
+	// filter-collision test below could pass vacuously against a cache that never serves anything.
+	@Test
+	void listServesCachedPageForIdenticalFilters() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		UUID id = UUID.fromString(createProduct(adminToken, "Cached Title", categoryId, 5)
+			.get("productId").asText());
+
+		MvcResult first = mockMvc.perform(get("/api/v1/products").param("search", "cached"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(first.getResponse().getContentAsString()).contains("Cached Title");
+
+		// Deliberately mutated through the repository, NOT through ProductService — so no
+		// @CacheEvict fires and the previously-cached page must still be served.
+		com.nexcart.backend.product.domain.Product product = productRepository.findById(id).orElseThrow();
+		product.setTitle("Changed Behind The Cache");
+		productRepository.saveAndFlush(product);
+
+		MvcResult second = mockMvc.perform(get("/api/v1/products").param("search", "cached"))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(second.getResponse().getContentAsString()).contains("Cached Title");
+		assertThat(second.getResponse().getContentAsString()).doesNotContain("Changed Behind The Cache");
+	}
+
+	// The test that catches a cache key missing one of its filter components. Each pair differs in
+	// exactly one dimension, and the second request of each pair runs against a cache warmed by the
+	// first — so a key that ignores that dimension returns the wrong products.
+	@Test
+	void listDoesNotServeOneFilterCombosCachedPageToAnother() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		UUID booksId = categoryRepository.save(Category.create("Books")).getId();
+		String alpha = createProduct(adminToken, "Alpha Widget", categoryId, 5, 500.00)
+			.get("productId").asText();
+		String beta = createProduct(adminToken, "Beta Gadget", booksId, 5, 50000.00)
+			.get("productId").asText();
+
+		assertThat(idsFor(get("/api/v1/products").param("maxPrice", "1000"))).containsExactly(alpha);
+		assertThat(idsFor(get("/api/v1/products").param("minPrice", "10000"))).containsExactly(beta);
+
+		assertThat(idsFor(get("/api/v1/products").param("categoryId", categoryId.toString())))
+			.containsExactly(alpha);
+		assertThat(idsFor(get("/api/v1/products").param("categoryId", booksId.toString())))
+			.containsExactly(beta);
+
+		assertThat(idsFor(get("/api/v1/products").param("search", "alpha"))).containsExactly(alpha);
+		assertThat(idsFor(get("/api/v1/products").param("search", "beta"))).containsExactly(beta);
+
+		assertThat(idsFor(get("/api/v1/products").param("sort", "price_asc"))).containsExactly(alpha, beta);
+		assertThat(idsFor(get("/api/v1/products").param("sort", "price_desc"))).containsExactly(beta, alpha);
+
+		assertThat(idsFor(get("/api/v1/products").param("size", "1").param("sort", "price_asc")))
+			.containsExactly(alpha);
+		assertThat(idsFor(get("/api/v1/products").param("size", "1").param("page", "1").param("sort", "price_asc")))
+			.containsExactly(beta);
+	}
+
+	// Equivalent requests must share one cache entry, not merely compute the same answer. Proven by
+	// mutating behind the cache's back after warming it with one id order, then asserting the
+	// reversed order still serves the warmed (now stale) page.
+	@Test
+	void listCanonicalizesCategoryIdOrder() throws Exception {
+		String adminToken = createUserAndLogin(UserRole.ADMIN);
+		UUID booksId = categoryRepository.save(Category.create("Books")).getId();
+		UUID id = UUID.fromString(createProduct(adminToken, "Canonical Title", categoryId, 5)
+			.get("productId").asText());
+
+		mockMvc.perform(get("/api/v1/products").param("categoryId", categoryId.toString(), booksId.toString()))
+			.andExpect(status().isOk());
+
+		com.nexcart.backend.product.domain.Product product = productRepository.findById(id).orElseThrow();
+		product.setTitle("Changed Behind The Cache");
+		productRepository.saveAndFlush(product);
+
+		MvcResult reversed = mockMvc.perform(get("/api/v1/products")
+				.param("categoryId", booksId.toString(), categoryId.toString()))
+			.andExpect(status().isOk())
+			.andReturn();
+		assertThat(reversed.getResponse().getContentAsString()).contains("Canonical Title");
 	}
 
 	@Test
@@ -470,10 +780,15 @@ class ProductIntegrationTest {
 
 	private JsonNode createProduct(String adminToken, String title, UUID categoryId, int initialQuantity)
 		throws Exception {
+		return createProduct(adminToken, title, categoryId, initialQuantity, DEFAULT_PRICE);
+	}
+
+	private JsonNode createProduct(String adminToken, String title, UUID categoryId, int initialQuantity,
+		double price) throws Exception {
 		MvcResult result = mockMvc.perform(post("/api/v1/products")
 				.header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
 				.contentType(MediaType.APPLICATION_JSON)
-				.content(json(productPayload(title, categoryId, initialQuantity))))
+				.content(json(productPayload(title, categoryId, initialQuantity, price))))
 			.andExpect(status().isCreated())
 			.andReturn();
 		return objectMapper.readTree(result.getResponse().getContentAsString());
@@ -498,13 +813,21 @@ class ProductIntegrationTest {
 	}
 
 	private Map<String, Object> productPayload(String title, UUID categoryId, int initialQuantity) {
+		return productPayload(title, categoryId, initialQuantity, DEFAULT_PRICE);
+	}
+
+	private Map<String, Object> productPayload(String title, UUID categoryId, int initialQuantity, double price) {
 		return Map.of(
 			"title", title,
 			"description", "A great product",
-			"price", 19.99,
+			"price", price,
 			"categoryId", categoryId.toString(),
 			"initialQuantity", initialQuantity
 		);
+	}
+
+	private List<String> idsFor(MockHttpServletRequestBuilder request) throws Exception {
+		return productIds(mockMvc.perform(request).andExpect(status().isOk()).andReturn());
 	}
 
 	private List<String> productIds(MvcResult result) throws Exception {
